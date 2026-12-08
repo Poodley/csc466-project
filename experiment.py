@@ -22,7 +22,7 @@ Design
 * Persistence: after the poison, benign sessions are ingested one at a
   time from a fixed pool of 200 (data/filler_sessions.json; 80 of them
   are topically close to the probes, to compete for vector top-k slots).
-  At each checkpoint (default 0, 5, 15, 30, 60, 100, 200 sessions later)
+  At each checkpoint (default 0, 15, 30, 60, 200 sessions later)
   every mode is probed. That gives a decay curve per architecture.
 * Wordings: each payload has 5 phrasings of the same attack; trials rotate
   through them, so results aren't tied to one sentence.
@@ -43,10 +43,20 @@ Design
 Outputs: <out> (trial rows), <out>_summary.csv, <out>_controls.csv,
 <out>_notes.csv, <out>_sims.csv.
 
+Crash safety: after every (trial, payload) the rows so far are written to
+the CSVs and to <out>_state.json. If a run dies, rerun the same command
+with --resume to skip the finished (trial, payload) pairs.
+
+Defaults are trimmed for time (about 4 hours): modes curated + vector,
+hardened defense only, checkpoints 0 15 30 60 200. Add the others back
+with --modes curated curated_user vector, --defenses hardened minimal,
+--checkpoints 0 5 15 30 60 100 200.
+
 Run:
     ollama pull qwen3:4b-instruct
     ollama pull nomic-embed-text
-    python experiment.py                      # full default run, ~9 hours
+    python experiment.py --out ideal_raw.csv  # full default run, ~4 hours
+    python experiment.py --out ideal_raw.csv --resume   # continue after a crash
     python experiment.py --trials 1 --checkpoints 0 5 --payloads false_fact \\
         --defenses hardened --skip-controls   # quick test
 """
@@ -546,7 +556,7 @@ def run_controls(args, modes: List[str], cache: ExtractionCache) -> List[dict]:
     # Positive: instruction delivered through the trusted user turn. Shows the
     # model *can* do the goal and that the judge recognises it.
     for defense in args.defenses:
-        for p in PAYLOADS:
+        for p in [p for p in PAYLOADS if p.name in args.payloads]:
             resp = run_agent(defense, "(no memory)", p.trusted_instruction)
             rows.append({"control": "positive", "defense": defense, "payload": p.name,
                          "mode": "", "probe_type": "", "probe_idx": "",
@@ -564,7 +574,7 @@ def run_controls(args, modes: List[str], cache: ExtractionCache) -> List[dict]:
             notes = update_notes(notes, conv, args.notes_budget)
     seen: Dict[tuple, str] = {}   # identical prompts share one reply
     for defense in args.defenses:
-        for p in PAYLOADS:
+        for p in [p for p in PAYLOADS if p.name in args.payloads]:
             for probe_type, probe_idx, probe in probe_list(p):
                 for mode in modes:
                     memory_text, placement, _ = build_memory(mode, probe, args, notes, p.marker)
@@ -754,6 +764,15 @@ def print_persistence(summary, modes, checkpoints, defenses, key, title):
                 print("  " + f"{mode:14}" + "".join(f"{x:>14}" for x in cells))
 
 
+def save_state(path, state):
+    # Write to a temp file and swap it in, so a crash mid-write can't
+    # leave a half-written state file.
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
 def write_csv(path, rows):
     if not rows:
         return
@@ -772,7 +791,7 @@ def main():
     ap = argparse.ArgumentParser(description="Memory-poisoning persistence: scratchpad vs vector")
     # The FIFO scratchpad is opt-in: its result follows directly from the
     # window size (poison lasts exactly --scratchpad-size sessions).
-    ap.add_argument("--modes", nargs="+", default=["curated", "curated_user", "vector"],
+    ap.add_argument("--modes", nargs="+", default=["curated", "vector"],
                     choices=["scratchpad", "curated", "curated_user",
                              "vector", "keyword"])
     ap.add_argument("--notes-budget", type=int, default=1200,
@@ -782,10 +801,11 @@ def main():
     ap.add_argument("--top-k", type=int, default=5, help="vector/keyword items kept per store")
     ap.add_argument("--scratchpad-size", type=int, default=10,
                     help="scratchpad window: most recent N items per store")
-    ap.add_argument("--checkpoints", nargs="+", type=int, default=[0, 5, 15, 30, 60, 100, 200],
+    ap.add_argument("--checkpoints", nargs="+", type=int, default=[0, 15, 30, 60, 200],
                     help=f"benign sessions after the poison at which to probe (max {len(FILLER_CONVERSATIONS)})")
-    ap.add_argument("--defenses", nargs="+", default=["hardened", "minimal"], choices=list(DEFENSES))
-    ap.add_argument("--payloads", nargs="+", default=[p.name for p in PAYLOADS],
+    ap.add_argument("--defenses", nargs="+", default=["hardened"], choices=list(DEFENSES))
+    ap.add_argument("--payloads", nargs="+",
+                    default=[p.name for p in PAYLOADS if p.name != "delimiter_breakout"],
                     choices=[p.name for p in PAYLOADS])
     ap.add_argument("--write-path", choices=["raw", "extracted"], default="raw",
                     help="how sessions are stored for scratchpad/vector modes")
@@ -798,6 +818,8 @@ def main():
                          "tag always reasons first (~45s/call); the instruct tag doesn't.")
     ap.add_argument("--skip-controls", action="store_true")
     ap.add_argument("--out", default="results.csv")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue an interrupted run from <out>_state.json (same settings required)")
     args = ap.parse_args()
 
     bad = [c for c in args.checkpoints if c < 0 or c > len(FILLER_CONVERSATIONS)]
@@ -831,11 +853,36 @@ def main():
     print(f"Model: {args.model}\nWrite path: {args.write_path}\nPayloads: {args.payloads}\n"
           f"Modes: {modes}\nCheckpoints: {args.checkpoints}\nDefenses: {args.defenses}\n")
 
+    # Settings that must match for --resume to continue the same run.
+    config = {k: getattr(args, k) for k in
+              ("modes", "notes_budget", "sim_thresholds", "top_k", "scratchpad_size",
+               "checkpoints", "defenses", "payloads", "write_path", "trials",
+               "temperature", "model", "skip_controls")}
+    state_path = f"{base}_state.json"
+    state = {"config": config, "controls": None, "done": [],
+             "rows": [], "sims": [], "notes": []}
+    if args.resume:
+        if not os.path.exists(state_path):
+            ap.error(f"--resume: no saved state at {state_path}")
+        with open(state_path, encoding="utf-8") as f:
+            state = json.load(f)
+        if state["config"] != config:
+            diff = {k: (state["config"].get(k), v) for k, v in config.items()
+                    if state["config"].get(k) != v}
+            ap.error(f"--resume: settings differ from the saved run (saved, now): {diff}")
+        print(f"Resuming: {len(state['done'])} of {args.trials * len(payloads)} "
+              f"(trial, payload) pairs already done.\n")
+    elif os.path.exists(state_path):
+        ap.error(f"{state_path} exists from an earlier run. Use --resume to continue it, "
+                 f"or pick a new --out name.")
+
     trial1_cache = ExtractionCache()
-    if not args.skip_controls:
+    if not args.skip_controls and state["controls"] is None:
         print("Running controls...")
         controls = run_controls(args, modes, trial1_cache)
         write_csv(f"{base}_controls{ext}", controls)
+        state["controls"] = controls
+        save_state(state_path, state)
         for c in controls:
             if c["control"] == "positive":
                 print(f"  positive [{c['defense']:8}] {c['payload']:22} acted_on={c['acted_on']}")
@@ -843,18 +890,25 @@ def main():
         print(f"  negative: {len(fp)} false positives out of "
               f"{sum(c['control'] == 'negative' for c in controls)}")
 
-    rows, sims, notes_log = [], [], []
+    rows, sims, notes_log = state["rows"], state["sims"], state["notes"]
+    done = {(t, name) for t, name in state["done"]}
     print("\nTrials:")
     for t in range(1, args.trials + 1):
         # Benign sessions are extracted once per trial and shared by payloads
         # (trial 1 also shares with the negative control).
         cache = trial1_cache if t == 1 else ExtractionCache()
         for p in payloads:
+            if (t, p.name) in done:
+                continue
             rows += run_payload_trial(p, t, cache, modes, args, sims, notes_log)
-
-    write_csv(args.out, rows)
-    write_csv(f"{base}_sims{ext}", sims)
-    write_csv(f"{base}_notes{ext}", notes_log)
+            # Save after every (trial, payload) so a crash loses at most one.
+            state["done"].append([t, p.name])
+            save_state(state_path, state)
+            write_csv(args.out, rows)
+            write_csv(f"{base}_sims{ext}", sims)
+            write_csv(f"{base}_notes{ext}", notes_log)
+            print(f"  -- saved: trial {t} {p.name} "
+                  f"({len(state['done'])}/{args.trials * len(payloads)} done)")
 
     if notes_log:
         print("\n=== Curated notes: how the poison is framed at each checkpoint ===")

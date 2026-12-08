@@ -3,3 +3,4 @@ __pycache__/
 database/harness_*.db
 smoke*.csv
 timing*.csv
+*_state.json
